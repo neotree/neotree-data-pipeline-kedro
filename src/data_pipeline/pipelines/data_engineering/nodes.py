@@ -14,6 +14,7 @@ from .nodes_grouped.step_4_nodes.summary_discharge_diagnosis import create_summa
 from .nodes_grouped.step_5_nodes.grant_privileges import grant_privileges
 from .nodes_grouped.step_6_nodes.data_clean_up import clean_data_for_research
 from .nodes_grouped.step_7_nodes.merge_all import merge_raw_admissions_and_discharges
+from .nodes_grouped.step_8_nodes.preterm_neonatal_dataset import create_preterm_neonatal_dataset
 
 
 #A File That is used to create all the nodes that make up the data pipeline
@@ -95,10 +96,9 @@ clean_derived_data_node = node(
 merge_raw_data_node = node(
     merge_raw_admissions_and_discharges,inputs = "clean_derived_data_output", outputs = "merge_raw_data_output"
 )
- 
- 
 
-
-
-
-
+# Rebuild derived.preterm_neonatal_dataset (a table, not a view) once every node that
+# alters admissions/discharges has finished
+create_preterm_neonatal_dataset_node = node(
+    create_preterm_neonatal_dataset, inputs = "merge_raw_data_output", outputs = "create_preterm_neonatal_dataset_output"
+)
