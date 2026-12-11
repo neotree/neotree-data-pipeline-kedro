@@ -1547,8 +1547,8 @@ def date_data_type_fix(table_name: str, columns: list, schema: str = 'derived', 
             if result and result[0][0]:
                 logging.info(f"Column '{column_name}' exists, validating data...")
 
-                # Quote column name to handle special characters like dots
-                column_quoted = f'"{column_name}"' if '.' in column_name or ' ' in column_name else column_name
+                # Preserve the exact case of the requested column.
+                column_quoted = _quote_identifier(column_name)
 
                 # VALIDATION: Sample data to check if it contains valid dates
                 sample_query = f"""
@@ -2082,9 +2082,8 @@ def _fix_dates_from_derived_direct(source_table: str, dest_table: str, date_colu
         source_col = dest_col
         logging.debug(f"Exact match: '{dest_col}' -> '{source_col}'")
 
-        # Quote column names if they contain dots or spaces
-        dest_col_quoted = f'"{dest_col}"' if '.' in dest_col or ' ' in dest_col else dest_col
-        source_col_quoted = f'"{source_col}"' if '.' in source_col or ' ' in source_col else source_col
+        dest_col_quoted = _quote_identifier(dest_col)
+        source_col_quoted = _quote_identifier(source_col)
 
         # Build individual update query
         update_query = f"""
@@ -2211,9 +2210,8 @@ def _fix_dates_to_clean_table(source_table: str, dest_table: str, date_columns):
             logging.debug(f"No matching column found for '{dest_col}' in source table")
             continue
 
-        # Quote column names if they contain dots or spaces
-        dest_col_quoted = f'"{dest_col}"' if '.' in dest_col or ' ' in dest_col else dest_col
-        source_col_quoted = f'"{source_col}"' if '.' in source_col or ' ' in source_col else source_col
+        dest_col_quoted = _quote_identifier(dest_col)
+        source_col_quoted = _quote_identifier(source_col)
 
         # Build individual update query
         update_query = f"""

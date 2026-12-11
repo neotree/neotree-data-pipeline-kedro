@@ -829,11 +829,52 @@ def drop_all_null_table_columns(
         return int(total_count), int(null_count)
 
     def _drop_column(column: str) -> None:
+        # Views depend on the original table column even when every row is NULL.
+        # Check first so a routine cleanup run does not log a failed DDL command.
+        dependency_query = f'''
+            SELECT EXISTS (
+                SELECT 1
+                FROM pg_depend dependency
+                JOIN pg_attribute attribute
+                  ON attribute.attrelid = dependency.refobjid
+                 AND attribute.attnum = dependency.refobjsubid
+                WHERE dependency.refobjid = to_regclass(
+                    '{qualified_table(schema, table_name).replace("'", "''")}'
+                )
+                  AND attribute.attname = '{str(column).replace("'", "''")}'
+                  AND dependency.classid = 'pg_rewrite'::regclass
+                  AND dependency.deptype = 'n'
+            );
+        '''
+        dependency_result = inject_sql_with_return(dependency_query)
+        if dependency_result and dependency_result[0][0]:
+            logging.warning(
+                "Keeping all-null column %s.%s.%s because a view depends on it",
+                schema,
+                table_name,
+                column,
+            )
+            return
+
         drop_query = (
             f"ALTER TABLE {qualified_table(schema, table_name)} "
             f"DROP COLUMN IF EXISTS {quote_identifier(column)};;"
         )
-        inject_sql(drop_query, f"DROP ALL-NULL COLUMN {schema}.{table_name}.{column}")
+        try:
+            inject_sql(drop_query, f"DROP ALL-NULL COLUMN {schema}.{table_name}.{column}")
+        except Exception as exc:
+            sqlstate = getattr(exc, "pgcode", None) or getattr(
+                getattr(exc, "orig", None), "pgcode", None
+            )
+            if sqlstate != "2BP01":
+                raise
+            logging.warning(
+                "Keeping all-null column %s.%s.%s because a database object depends on it",
+                schema,
+                table_name,
+                column,
+            )
+            return
         dropped_columns.append(column)
 
     for column in table_columns:
