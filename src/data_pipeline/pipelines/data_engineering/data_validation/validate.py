@@ -771,11 +771,16 @@ def finalize_validation():
                 receiver_key = VALIDATION_MAIL_RECEIVERS[category]
                 email_recipients = params.get(receiver_key)
                 if email_recipients:
-                    sent = send_log_via_email(
-                        log_file_path,
-                        email_receivers=email_recipients,
-                        category=category,
-                    )
+                    try:
+                        sent = send_log_via_email(
+                            log_file_path,
+                            email_receivers=email_recipients,
+                            category=category,
+                        )
+                    except Exception as e:
+                        # Email problems are logged but must never block the pipeline
+                        logging.error(f"Failed to send {category} validation email: {e}")
+                        sent = False
                     email_sent = sent or email_sent
 
         if run_id:

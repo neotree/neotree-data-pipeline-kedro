@@ -1,6 +1,10 @@
 #Query to create the Summary_Joined_Admissions_Discharges table.
 def create_convinience_views_query():
-  return ''' DROP TABLE IF EXISTS derived.summary_joined_admissions_discharges;;
+  # Derived columns may be missing from the joined table (e.g. admissions tidy failed
+  # or the source data had no temperature); ensure they exist so the views can be built.
+  return ''' ALTER TABLE derived.joined_admissions_discharges ADD COLUMN IF NOT EXISTS "TempThermia.value" TEXT;;
+            ALTER TABLE derived.joined_admissions_discharges ADD COLUMN IF NOT EXISTS "AWGroup.value" TEXT;;
+            DROP TABLE IF EXISTS derived.summary_joined_admissions_discharges;;
             CREATE TABLE derived.summary_joined_admissions_discharges AS
             SELECT derived.joined_admissions_discharges."uid" AS "uid", 
             derived.joined_admissions_discharges."facility" AS "facility", 

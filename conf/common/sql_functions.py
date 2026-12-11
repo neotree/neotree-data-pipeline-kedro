@@ -1056,7 +1056,8 @@ def get_expected_sql_type(col_type: str, column_name: str = '', table_name: str 
     elif "float" in col_type:
         return "DOUBLE PRECISION"
     elif "int" in col_type:
-        return "INTEGER"
+        # BIGINT: 32-bit INTEGER overflows on large ids/timestamps ("integer out of range")
+        return "BIGINT"
     else:
         return "TEXT"
 
@@ -1198,7 +1199,7 @@ def verify_and_fix_column_type(table_name, schema, column, expected_type):
                         ELSE "{column}"::TIMESTAMP
                     END;;
                 '''
-            elif "INTEGER" in expected_type.upper():
+            elif "INTEGER" in expected_type.upper() or "BIGINT" in expected_type.upper():
                 alter_query = f'''
                     ALTER TABLE "{schema}"."{table_name}"
                     ALTER COLUMN "{column}" TYPE {expected_type} USING
@@ -1371,6 +1372,23 @@ def generate_upsert_queries_and_create_table(table_name: str, df: pd.DataFrame):
                 WHERE table_schema = %s AND table_name = %s
             """, (schema, table_name))
             existing_cols = {row[0] for row in cur.fetchall()}
+
+            # Widen legacy 32-bit INTEGER columns that now receive integers outside
+            # the int4 range (fixes "integer out of range" on upsert).
+            cur.execute("""
+                SELECT column_name
+                FROM information_schema.columns
+                WHERE table_schema = %s AND table_name = %s
+                  AND data_type IN ('integer', 'smallint')
+            """, (schema, table_name))
+            for (int_col,) in cur.fetchall():
+                if int_col not in df.columns:
+                    continue
+                numeric = pd.to_numeric(df[int_col], errors='coerce')
+                if numeric.notna().any() and (numeric.abs() > 2147483647).any():
+                    cur.execute(sql.SQL("ALTER TABLE {}.{} ALTER COLUMN {} TYPE BIGINT").format(
+                        sql.Identifier(schema), sql.Identifier(table_name), sql.Identifier(int_col)))
+                    logging.info(f"Widened {schema}.{table_name}.{int_col} to BIGINT")
 
             for col in df.columns:
                 if col not in existing_cols:
