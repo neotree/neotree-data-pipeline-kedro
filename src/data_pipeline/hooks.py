@@ -26,6 +26,12 @@ class ProjectHooks:
         }
 
     @hook_impl
+    def after_pipeline_run(self):
+        """Log the biggest time sinks of the run (see conf/common/query_profiler.py)."""
+        from conf.common.query_profiler import profiler
+        profiler.log_summary()
+
+    @hook_impl
     def register_config_loader(self, conf_paths: Iterable[str]):
         return ConfigLoader(conf_paths)
   

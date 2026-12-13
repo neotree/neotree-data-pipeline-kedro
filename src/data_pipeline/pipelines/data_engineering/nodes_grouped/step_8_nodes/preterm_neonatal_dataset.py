@@ -22,14 +22,17 @@ def create_preterm_neonatal_dataset(previous_output):
     Runs last, after every node that alters derived.admissions / derived.discharges,
     so nothing depends on those tables while they are being updated. A failure here
     is logged but does not fail the pipeline: the previous copy of the table is kept.
+    It still runs when the upstream merge node reports a failure.
     """
     try:
         if env == 'demo':
             return dict(status='Success', message="Skippable Task")
 
-        if previous_output is None:
-            logging.error("Creating preterm neonatal dataset skipped: previous node did not complete")
-            return None
+        if previous_output is None or previous_output.get('status') == 'Failed':
+            # The dataset only needs derived.admissions / derived.discharges, which
+            # are final once the clean-up step is done, so an upstream merge failure
+            # must not stop it from being refreshed.
+            logging.warning("Upstream merge did not succeed; building preterm neonatal dataset anyway")
 
         if not (table_exists('derived', 'admissions') and table_exists('derived', 'discharges')):
             logging.warning("Creating preterm neonatal dataset skipped: admissions/discharges not found")

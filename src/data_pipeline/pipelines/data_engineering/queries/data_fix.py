@@ -1980,9 +1980,9 @@ def _fix_dates_from_clean_sessions(source_table: str, dest_table: str, date_colu
                     AND d."{dest_col}" IS NULL
                     RETURNING d.uid
                 )
-                SELECT COUNT(*) AS updated_count,
-                    ARRAY_AGG(DISTINCT uid ORDER BY uid) FILTER (WHERE uid IS NOT NULL) AS sample_uids
-                FROM (SELECT uid FROM updated LIMIT 5) sampled;
+                SELECT (SELECT COUNT(*) FROM updated) AS updated_count,
+                    (SELECT ARRAY_AGG(DISTINCT uid ORDER BY uid) FROM (SELECT uid FROM updated LIMIT 5) sampled
+                     WHERE uid IS NOT NULL) AS sample_uids;
             """
         else:
                 # Standalone column (no .value suffix)
@@ -2015,9 +2015,9 @@ def _fix_dates_from_clean_sessions(source_table: str, dest_table: str, date_colu
                         AND p.date_val IS NOT NULL
                         RETURNING d.uid
                     )
-                    SELECT COUNT(*) AS updated_count,
-                        ARRAY_AGG(DISTINCT uid ORDER BY uid) FILTER (WHERE uid IS NOT NULL) AS sample_uids
-                    FROM (SELECT uid FROM updated LIMIT 5) sampled;
+                    SELECT (SELECT COUNT(*) FROM updated) AS updated_count,
+                    (SELECT ARRAY_AGG(DISTINCT uid ORDER BY uid) FROM (SELECT uid FROM updated LIMIT 5) sampled
+                     WHERE uid IS NOT NULL) AS sample_uids;
                 """
 
         try:
@@ -2115,9 +2115,9 @@ def _fix_dates_from_derived_direct(source_table: str, dest_table: str, date_colu
                 AND p.date_val IS NOT NULL
                 RETURNING d.uid
             )
-            SELECT COUNT(*) AS updated_count,
-                ARRAY_AGG(DISTINCT uid ORDER BY uid) FILTER (WHERE uid IS NOT NULL) AS sample_uids
-            FROM (SELECT uid FROM updated LIMIT 5) sampled;
+            SELECT (SELECT COUNT(*) FROM updated) AS updated_count,
+                    (SELECT ARRAY_AGG(DISTINCT uid ORDER BY uid) FROM (SELECT uid FROM updated LIMIT 5) sampled
+                     WHERE uid IS NOT NULL) AS sample_uids;
         """
 
 
@@ -2243,9 +2243,9 @@ def _fix_dates_to_clean_table(source_table: str, dest_table: str, date_columns):
                     AND p.date_val IS NOT NULL
                     RETURNING d.uid
                 )
-                SELECT COUNT(*) AS updated_count,
-                    ARRAY_AGG(DISTINCT uid ORDER BY uid) FILTER (WHERE uid IS NOT NULL) AS sample_uids
-                FROM (SELECT uid FROM updated LIMIT 5) sampled;
+                SELECT (SELECT COUNT(*) FROM updated) AS updated_count,
+                    (SELECT ARRAY_AGG(DISTINCT uid ORDER BY uid) FROM (SELECT uid FROM updated LIMIT 5) sampled
+                     WHERE uid IS NOT NULL) AS sample_uids;
             """
         try:
             result = inject_sql_with_return(update_query)
@@ -2913,10 +2913,30 @@ def backfill_clean_table_renamed_keys(
                 continue
 
             source_cols = [col for col, present in ((new_col, has_new), (old_col, has_old)) if present]
-            source_expr = (
-                f'b.{_quote_identifier(source_cols[0])}' if len(source_cols) == 1
-                else 'COALESCE(' + ', '.join(f'b.{_quote_identifier(c)}' for c in source_cols) + ')'
-            )
+            if len(source_cols) == 1:
+                source_expr = f'b.{_quote_identifier(source_cols[0])}'
+            else:
+                # The renamed pair can have different types on the base table
+                # (e.g. timestamp vs text), and COALESCE refuses to mix them
+                # ("COALESCE types timestamp without time zone and text cannot be
+                # matched"). Compare as text in that case; the UPDATE casts the
+                # result back to the clean column's type.
+                try:
+                    type_rows = inject_sql_with_return(f"""
+                        SELECT column_name, data_type FROM information_schema.columns
+                        WHERE table_schema = '{_escape_sql_literal(schema)}'
+                        AND table_name = '{_escape_sql_literal(base_table)}'
+                        AND column_name IN ({', '.join("'" + _escape_sql_literal(c) + "'" for c in source_cols)});
+                    """)
+                except Exception as ex:
+                    logging.warning("Could not read source column types for %s.%s: %s", base_table, clean_col, ex)
+                    continue
+                source_types = {row[0]: row[1] for row in (type_rows or [])}
+                mixed_types = len(set(source_types.values())) > 1
+                source_expr = 'COALESCE(' + ', '.join(
+                    f'b.{_quote_identifier(c)}::text' if mixed_types else f'b.{_quote_identifier(c)}'
+                    for c in source_cols
+                ) + ')'
 
             target_type_query = f"""
                 SELECT data_type FROM information_schema.columns

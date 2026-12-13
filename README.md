@@ -277,6 +277,67 @@ Validation issues are also saved in the database for trend reporting:
 
 The summary logs are emailed to the category-specific receiver lists configured in `database.ini`, using `validation_email_interval_days` to control how often summary emails are sent.
 
+## QUERY PROFILING
+The pipeline can show you which queries are slow and why, so they can be optimised. It is implemented in `conf/common/query_profiler.py`. Settings can be put in `database.ini` (per environment) or passed as environment variables; see **Configuration** below.
+
+### Configuration
+Put the settings in the section of the environment you run, e.g. to profile `dev` only (`prod` stays untouched):
+
+    [postgresql_dev]
+    host = localhost
+    ...
+    profile_slow_seconds = 5
+    explain = 1
+    explain_analyze = 1
+    explain_match = joined,clean
+    explain_max = 15
+
+Each `database.ini` key has an equivalent environment variable, which **overrides** the file for that run (an empty variable is ignored; use `0` to switch something off):
+
+| `database.ini` key | Environment variable | Default |
+|---|---|---|
+| `profile_slow_seconds` | `NEOTREE_PROFILE_SLOW_SECONDS` | `5` |
+| `profile_log` | `NEOTREE_PROFILE_LOG` | `logs/query_profile.jsonl` |
+| `explain` | `NEOTREE_EXPLAIN` | off |
+| `explain_analyze` | `NEOTREE_EXPLAIN_ANALYZE` | off |
+| `explain_match` | `NEOTREE_EXPLAIN_MATCH` | (everything) |
+| `explain_max` | `NEOTREE_EXPLAIN_MAX` | `25` |
+
+Boolean values accept `1`, `true`, `yes` or `on`. `explain_match` is a comma-separated list of words and is case-insensitive (`Joined` matches `JOINED_ADMISSIONS`); it is a substring match, so `clean` also matches `clean_discharges`, and a very short word such as `all` matches almost everything. The file used is `conf/local/database.ini` in the directory you run from, the section is chosen by `--env`, and a missing file, section or key simply means the defaults. Below, settings are written as environment variables; the `database.ini` key is the lowercase name without the `NEOTREE_` prefix.
+
+### What is always on (timing)
+Every SQL statement the pipeline runs is timed. No setting is needed.
+1. Statements slower than 5 seconds are appended to `logs/query_profile.jsonl` (one JSON object per line: time, operation name, query fingerprint, seconds, rows, redacted SQL).
+2. When a run finishes, `kedro_info.log` gets a block called `QUERY PROFILE (top 15 by total time)`. Statements are grouped by query shape, so a query that runs thousands of times with different values appears as one line with its total time and number of calls. Read this block first: it tells you which queries are worth explaining.
+
+`profile_slow_seconds` sets the threshold (set it to `0` to turn profiling off completely) and `profile_log` sets where the records are written.
+
+### Opt-in: capturing EXPLAIN plans
+A plan shows how PostgreSQL executed (or would execute) a query: which indexes it used, which tables it scanned fully, and where its row estimates were wrong. Plans are only captured for statements that are slower than `NEOTREE_PROFILE_SLOW_SECONDS`, and only when you switch them on. Each of the settings below is a separate opt-in:
+
+1. **`NEOTREE_EXPLAIN=1` - estimated plans.** Runs `EXPLAIN` on slow statements and stores the plan in `query_profile.jsonl`. This is the planner's estimate: it does **not execute** the statement, so it is cheap and safe for `SELECT`, `INSERT`, `UPDATE` and `DELETE` alike. Use it to spot full table scans (`Seq Scan`) on big tables, missing indexes and bad join strategies. Statements that cannot be explained (`ALTER`, `CREATE`, `DROP`, `DO` blocks) are timed only.
+2. **`NEOTREE_EXPLAIN_ANALYZE=1` - actual plans (needs `NEOTREE_EXPLAIN=1`).** Upgrades the plan to `EXPLAIN (ANALYZE, BUFFERS)`, which adds the real execution time, real row counts and buffer (cache/disk) usage per step. Because `ANALYZE` actually runs the query a second time, it is only applied to statements that cannot write (`SELECT` / `WITH ... SELECT`), inside a `READ ONLY` transaction that is rolled back. `INSERT`/`UPDATE`/`DELETE` statements always get the estimated plan only, so data is never changed twice. Expect the run to be slower, so use this on `dev`/`stage` or a one-off profiling run, not on every production run.
+3. **`NEOTREE_EXPLAIN_MATCH=joined,clean_data` - only explain what you care about.** A comma-separated list of words. A plan is only captured when the operation name or the start of the SQL contains one of them (case-insensitive). Without it every slow statement is eligible.
+4. **`NEOTREE_EXPLAIN_MAX=25` - how many plans per run.** An upper limit on captured plans (default `25`). In addition only one plan is captured per query shape per run, because the same query often repeats thousands of times.
+
+Example, profiling a one-off run on `dev` with actual plans for the join and clean-up steps:
+
+    NEOTREE_EXPLAIN=1 NEOTREE_EXPLAIN_ANALYZE=1 NEOTREE_EXPLAIN_MATCH=joined,clean kedro run --env=dev
+
+Example, cheap estimated plans for everything slow in a normal run:
+
+    NEOTREE_EXPLAIN=1 kedro run --env=dev
+
+### Reading the output
+Each captured record in `logs/query_profile.jsonl` has a `plan_summary` with the facts that usually drive tuning:
+1. `seq_scans` - tables read in full, with the (redacted) filter. A big table here with a selective filter usually needs an index.
+2. `misestimates` - plan steps where the estimated and actual row counts differ by 10x or more (actual plans only). This usually means stale statistics: run `ANALYZE` on the table.
+3. `total_cost`, `planning_ms`, `execution_ms`, `node_types` - overall size of the plan and how long it took (`execution_ms` only with `NEOTREE_EXPLAIN_ANALYZE`).
+4. `explain_mode` is `estimate` or `analyze`, and `plan` holds the full plan in JSON. Use `fingerprint` to follow the same query across runs, e.g. `jq 'select(.fingerprint=="08c37db21474")' logs/query_profile.jsonl`.
+
+### Privacy
+Queries and plans in this pipeline can contain patient values. Everything written to `query_profile.jsonl` has quoted values replaced by `'<redacted>'` and the file is created readable by its owner only (`0600`). Plain numbers are not redacted. Profiling can never stop the pipeline: if an `EXPLAIN` fails, the error is recorded in the record (`explain_error`) and the run continues.
+
 ## COMMON SETUP ERRORS
 > `ModuleNotFoundError: No module named 'psycopg2'`
 To fix the above error, please install 'psycopg2-binary' in your virtual environment e.g using pip `pip install psycopg2-binary `

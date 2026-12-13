@@ -554,12 +554,60 @@ def read_peads_discharges_not_joined() -> Optional[str]:
     )
 
 
+MAX_RECONCILIATION_KEYS = 50000
+
+
+def reconciliation_key_filter_sql(
+    restrict_to: pd.DataFrame,
+    join_columns: List[str],
+) -> Optional[str]:
+    """SQL predicate limiting one-sided joined rows to those that can possibly match
+    `restrict_to`: same join columns, with `uid` compared exactly like the pandas
+    merge in createJoinedDataSet does (trimmed, upper-cased).
+
+    Returns "" when there are too many keys to be worth filtering (read everything,
+    as before) and None when there is nothing to match against (nothing can match).
+    """
+    columns = [c for c in join_columns if c in restrict_to.columns]
+    if restrict_to.empty or not columns:
+        return None
+
+    keys = restrict_to[columns].dropna().astype(str)
+    if "uid" in columns:
+        keys["uid"] = keys["uid"].str.strip().str.upper()
+    keys = keys.drop_duplicates()
+    if keys.empty:
+        return None
+    if len(keys) > MAX_RECONCILIATION_KEYS:
+        return ""
+
+    def column_expr(column: str) -> str:
+        expr = f"{quote_identifier(column)}::text"
+        return f"UPPER(TRIM({expr}))" if column == "uid" else expr
+
+    key_list = ", ".join(column_expr(c) for c in columns)
+    values = ", ".join(
+        "(" + ", ".join(sql_literal(v) for v in row) + ")"
+        for row in keys.itertuples(index=False, name=None)
+    )
+    return f"AND ({key_list}) IN (VALUES {values})"
+
+
 def read_one_sided_joined_records(
     joined_table: str,
     present_key_col: str,
     missing_key_col: str,
     schema: str = "derived",
+    restrict_to: Optional[pd.DataFrame] = None,
+    join_columns: Optional[List[str]] = None,
 ) -> Optional[str]:
+    """Query for joined rows that have only one side (an admission still waiting
+    for its discharge, or a discharge whose admission hasn't arrived).
+
+    These rows are only ever reconciled against newly arrived records from the other
+    side, so when `restrict_to` (those new records) is given, only one-sided rows
+    sharing a join key with them are read, not the whole backlog of one-sided rows.
+    """
     if not table_exists(schema, joined_table):
         return None
 
@@ -571,6 +619,15 @@ def read_one_sided_joined_records(
             )
             return None
 
+    key_filter = ""
+    if restrict_to is not None:
+        key_filter = reconciliation_key_filter_sql(restrict_to, join_columns or ["uid", "facility"])
+        if key_filter is None:
+            logging.info(
+                f"No new counterpart records for {joined_table}; skipping one-sided read"
+            )
+            return None
+
     return f"""SELECT *
 FROM {qualified_table(schema, joined_table)}
 WHERE {quote_identifier(present_key_col)} IS NOT NULL
@@ -578,7 +635,8 @@ WHERE {quote_identifier(present_key_col)} IS NOT NULL
   AND (
       {quote_identifier(missing_key_col)} IS NULL
       OR {quote_identifier(missing_key_col)}::TEXT = ''
-  );"""
+  )
+  {key_filter};"""
 
 
 def present_values(df: pd.DataFrame, column: str) -> pd.Series:
@@ -897,6 +955,8 @@ def create_and_write_joined_table(
         joined_table=joined_table,
         present_key_col="unique_key",
         missing_key_col="unique_key_discharge",
+        restrict_to=right_df,
+        join_columns=join_columns,
     )
     existing_left_df = run_query_and_return_df(existing_left_query) if existing_left_query else pd.DataFrame()
     reconciled_left_df, matched_left_keys, consumed_right_keys = build_reconciled_one_sided_matches(
@@ -917,6 +977,8 @@ def create_and_write_joined_table(
         joined_table=joined_table,
         present_key_col="unique_key_discharge",
         missing_key_col="unique_key",
+        restrict_to=left_df,
+        join_columns=join_columns,
     )
     existing_right_df = run_query_and_return_df(existing_right_query) if existing_right_query else pd.DataFrame()
     reconciled_right_df, matched_right_keys, consumed_left_keys = build_reconciled_one_sided_matches(

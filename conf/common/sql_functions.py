@@ -3,6 +3,7 @@ import sys
 import json
 import re
 import hashlib
+import time
 from typing import TYPE_CHECKING, Optional, Dict, Iterable, List, Tuple
 from collections import defaultdict
 from datetime import datetime, date
@@ -13,6 +14,7 @@ import numpy as np
 from conf.common.logger import setup_logger
 from conf.common.format_error import formatError
 from .config import config
+from .query_profiler import profiler
 
 
 def _redact_sql_for_log(sql_text, limit: int = 500) -> str:
@@ -282,8 +284,13 @@ def inject_sql(sql_script, file_name):
                 if not command:
                     continue
                 try:
+                    started = time.perf_counter()
                     cur.execute(command)
                     raw_conn.commit()  # type: ignore[union-attr]  # Commit after each successful command
+                    profiler.observe(
+                        "inject_sql", file_name, command, time.perf_counter() - started,
+                        rows=cur.rowcount, explain_runner=_run_explain,
+                    )
                 except Exception as e:
                     # A failed PostgreSQL statement leaves the transaction aborted.
                     # Clear it before returning this pooled connection to other tables.
@@ -536,6 +543,30 @@ def append_data(df: pd.DataFrame, table_name):
 #         raise e
 
 
+def _run_explain(sql_script, analyze=False, bind_params=None, expanding_params=None):
+    """EXPLAIN a statement on its own connection (never the caller's transaction).
+
+    Plain EXPLAIN only plans; ANALYZE executes, so the profiler only asks for it for
+    read-only statements, and it runs in a READ ONLY transaction that is rolled back.
+    Returns the parsed FORMAT JSON plan.
+    """
+    if not engine or not text:
+        raise RuntimeError("Database engine not initialized")
+    options = "ANALYZE, BUFFERS, FORMAT JSON" if analyze else "FORMAT JSON"
+    statement = text(f"EXPLAIN ({options}) {str(sql_script).strip().rstrip(';')}")
+    if expanding_params:
+        statement = statement.bindparams(*(bindparam(name, expanding=True) for name in expanding_params))
+    with engine.connect() as conn:  # type: ignore[union-attr]
+        transaction = conn.begin()
+        try:
+            conn.execute(text("SET TRANSACTION READ ONLY"))
+            conn.execute(text("SET LOCAL statement_timeout = '600s'"))
+            result = conn.execute(statement, bind_params or {}).scalar()
+        finally:
+            transaction.rollback()
+    return json.loads(result) if isinstance(result, str) else result
+
+
 def inject_sql_with_return(sql_script, bind_params=None, expanding_params=None):
     """
     Execute SQL and return results as list of tuples.
@@ -560,10 +591,17 @@ def inject_sql_with_return(sql_script, bind_params=None, expanding_params=None):
                 *(bindparam(name, expanding=True) for name in expanding_params)
             )
         # Use connect() for read operations - no transaction needed
+        started = time.perf_counter()
         with engine.connect() as conn:  # type: ignore[union-attr]
             result = conn.execute(statement, bind_params or {})
             data = list(result.fetchall())  #  type: ignore[union-attr]
-            return data
+        profiler.observe(
+            "inject_sql_with_return", "query", sql_script, time.perf_counter() - started,
+            rows=len(data),
+            explain_runner=lambda sql_text, analyze: _run_explain(
+                sql_text, analyze, bind_params, expanding_params),
+        )
+        return data
 
     except Exception as e:
         logging.error(f"Error executing SQL: {_redact_sql_for_log(str(e))}")
@@ -694,6 +732,151 @@ def drop_all_null_dataframe_columns(
     return df, null_columns
 
 
+def build_table_rebuild_sql(schema: str, table_name: str) -> str:
+    """SQL (one DO block, therefore one transaction) that rebuilds a table to
+    reclaim the slots of dropped columns.
+
+    Postgres views bind to a table by OID, so after ``table`` is renamed to
+    ``table_backup`` every dependent view follows the backup and
+    ``DROP TABLE table_backup`` fails with "other objects depend on it". The
+    block therefore records every (transitively) dependent view, drops them,
+    swaps the tables, drops the backup and recreates the views with their
+    original definition, options, owner and grants. Any failure aborts the whole
+    block, which Postgres rolls back atomically: the original table and views
+    are left exactly as they were.
+    """
+    target = qualified_table(schema, table_name)
+    rebuild = qualified_table(schema, table_name + "_rebuild")
+    backup = qualified_table(schema, table_name + "_backup")
+    return f"""
+        DO $$
+        DECLARE
+            original_row_count BIGINT;
+            rebuild_row_count BIGINT;
+            dep RECORD;
+            unsupported TEXT;
+            quarantine_name TEXT;
+        BEGIN
+            -- A leftover {table_name}_backup (e.g. from a manual rebuild that kept it after a
+            -- failed validation) may be the only intact copy of that data, so it is never
+            -- dropped. It is renamed out of the way instead -- unless one has already been
+            -- quarantined, in which case a human has to deal with them first.
+            IF EXISTS (
+                SELECT FROM pg_tables
+                WHERE schemaname = {sql_literal(schema)}
+                AND tablename = {sql_literal(table_name + "_backup")}
+            ) THEN
+                IF EXISTS (
+                    SELECT FROM pg_tables
+                    WHERE schemaname = {sql_literal(schema)}
+                    AND starts_with(tablename, {sql_literal(table_name + "_backup_")})
+                    AND substr(tablename, length({sql_literal(table_name + "_backup_")}) + 1) ~ '^[0-9]{{14}}$'
+                ) THEN
+                    RAISE EXCEPTION 'Cannot rebuild %.%: a stale backup exists and an earlier one is already quarantined (%_backup_<timestamp>). Review and drop them first.',
+                        {sql_literal(schema)}, {sql_literal(table_name)}, {sql_literal(table_name)};
+                END IF;
+                quarantine_name := {sql_literal(table_name + "_backup_")} || to_char(clock_timestamp(), 'YYYYMMDDHH24MISS');
+                IF length(quarantine_name) > 63 THEN
+                    RAISE EXCEPTION 'Cannot quarantine stale backup of %.%: name too long', {sql_literal(schema)}, {sql_literal(table_name)};
+                END IF;
+                EXECUTE format('ALTER TABLE %I.%I RENAME TO %I', {sql_literal(schema)}, {sql_literal(table_name + "_backup")}, quarantine_name);
+                RAISE WARNING 'Stale backup %.%_backup renamed to %.% (not dropped); drop it once reviewed',
+                    {sql_literal(schema)}, {sql_literal(table_name)}, {sql_literal(schema)}, quarantine_name;
+            END IF;
+
+            -- A leftover from an interrupted manual rebuild; always safe to recreate.
+            DROP TABLE IF EXISTS {rebuild};
+
+            SELECT COUNT(*) INTO original_row_count FROM {target};
+
+            -- Every view / materialized view that depends on the table, directly or
+            -- through other views, with what is needed to recreate it.
+            DROP TABLE IF EXISTS pg_temp.neotree_rebuild_dependents;
+            CREATE TEMP TABLE neotree_rebuild_dependents ON COMMIT DROP AS
+            WITH RECURSIVE deps(view_oid, depth) AS (
+                SELECT DISTINCT r.ev_class, 1
+                FROM pg_depend d
+                JOIN pg_rewrite r ON r.oid = d.objid
+                WHERE d.classid = 'pg_rewrite'::regclass
+                  AND d.refclassid = 'pg_class'::regclass
+                  AND d.refobjid = {sql_literal(target)}::regclass
+                  AND r.ev_class <> d.refobjid
+                UNION
+                SELECT r.ev_class, deps.depth + 1
+                FROM deps
+                JOIN pg_depend d ON d.refobjid = deps.view_oid
+                JOIN pg_rewrite r ON r.oid = d.objid
+                WHERE d.classid = 'pg_rewrite'::regclass
+                  AND d.refclassid = 'pg_class'::regclass
+                  AND r.ev_class <> deps.view_oid
+            )
+            SELECT c.oid AS view_oid,
+                   MAX(deps.depth) AS depth,
+                   n.nspname AS view_schema,
+                   c.relname AS view_name,
+                   c.relkind AS view_kind,
+                   pg_get_viewdef(c.oid, true) AS view_def,
+                   c.reloptions AS view_options,
+                   pg_get_userbyid(c.relowner) AS view_owner,
+                   (SELECT string_agg(
+                        format('GRANT %s ON %I.%I TO %s', a.privilege_type,
+                               n.nspname, c.relname,
+                               CASE WHEN a.grantee = 0 THEN 'PUBLIC'
+                                    ELSE quote_ident(pg_get_userbyid(a.grantee)) END),
+                        '; ')
+                    FROM aclexplode(c.relacl) a
+                    WHERE a.grantee <> c.relowner) AS view_grants
+            FROM deps
+            JOIN pg_class c ON c.oid = deps.view_oid
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            GROUP BY c.oid, n.nspname, c.relname, c.relkind, c.reloptions,
+                     c.relowner, c.relacl;
+
+            SELECT string_agg(view_schema || '.' || view_name, ', ') INTO unsupported
+            FROM neotree_rebuild_dependents WHERE view_kind <> 'v';
+            IF unsupported IS NOT NULL THEN
+                RAISE EXCEPTION 'Cannot rebuild %.%: dependent non-view objects must be handled manually: %',
+                    {sql_literal(schema)}, {sql_literal(table_name)}, unsupported;
+            END IF;
+
+            CREATE TABLE {rebuild} (LIKE {target} INCLUDING ALL);
+            INSERT INTO {rebuild} SELECT * FROM {target};
+
+            SELECT COUNT(*) INTO rebuild_row_count FROM {rebuild};
+            IF rebuild_row_count <> original_row_count THEN
+                RAISE EXCEPTION 'Row count mismatch while rebuilding %.%: % vs %',
+                    {sql_literal(schema)}, {sql_literal(table_name)},
+                    original_row_count, rebuild_row_count;
+            END IF;
+
+            -- Drop dependents, most dependent first.
+            FOR dep IN SELECT * FROM neotree_rebuild_dependents ORDER BY depth DESC, view_name LOOP
+                EXECUTE format('DROP VIEW %I.%I', dep.view_schema, dep.view_name);
+            END LOOP;
+
+            ALTER TABLE {target} RENAME TO {quote_identifier(table_name + "_backup")};
+            ALTER TABLE {rebuild} RENAME TO {quote_identifier(table_name)};
+            DROP TABLE {backup};
+
+            -- Recreate dependents, least dependent first.
+            FOR dep IN SELECT * FROM neotree_rebuild_dependents ORDER BY depth ASC, view_name LOOP
+                EXECUTE format('CREATE VIEW %I.%I %s AS %s',
+                    dep.view_schema, dep.view_name,
+                    CASE WHEN dep.view_options IS NULL THEN ''
+                         ELSE 'WITH (' || array_to_string(dep.view_options, ', ') || ')' END,
+                    rtrim(dep.view_def, '; ' || chr(10)));
+                IF dep.view_owner <> current_user THEN
+                    EXECUTE format('ALTER VIEW %I.%I OWNER TO %I',
+                        dep.view_schema, dep.view_name, dep.view_owner);
+                END IF;
+                IF dep.view_grants IS NOT NULL THEN
+                    EXECUTE dep.view_grants;
+                END IF;
+            END LOOP;
+        END $$;
+    """
+
+
 def compact_table_to_reclaim_dropped_columns(
     table_name: str,
     schema: str = "derived",
@@ -701,64 +884,7 @@ def compact_table_to_reclaim_dropped_columns(
     if not table_exists(schema, table_name):
         return False
 
-    rebuild_query = f'''
-        DO $$
-        DECLARE
-            original_row_count BIGINT;
-            rebuild_row_count BIGINT;
-            backup_exists BOOLEAN := FALSE;
-        BEGIN
-            SELECT COUNT(*) INTO original_row_count
-            FROM {qualified_table(schema, table_name)};
-
-            SELECT EXISTS (
-                SELECT FROM information_schema.tables
-                WHERE table_schema = {sql_literal(schema)}
-                AND table_name = {sql_literal(table_name + "_backup")}
-            ) INTO backup_exists;
-
-            IF backup_exists THEN
-                RAISE EXCEPTION 'Backup table already exists for %.%',
-                    {sql_literal(schema)}, {sql_literal(table_name)};
-            END IF;
-
-            CREATE TABLE {qualified_table(schema, table_name + "_rebuild")}
-            (LIKE {qualified_table(schema, table_name)} INCLUDING ALL);
-
-            INSERT INTO {qualified_table(schema, table_name + "_rebuild")}
-            SELECT * FROM {qualified_table(schema, table_name)};
-
-            SELECT COUNT(*) INTO rebuild_row_count
-            FROM {qualified_table(schema, table_name + "_rebuild")};
-
-            IF rebuild_row_count != original_row_count THEN
-                RAISE EXCEPTION 'Row count mismatch while rebuilding %.%: % vs %',
-                    {sql_literal(schema)}, {sql_literal(table_name)}, original_row_count,
-                    rebuild_row_count;
-            END IF;
-
-            ALTER TABLE {qualified_table(schema, table_name)}
-            RENAME TO {quote_identifier(table_name + "_backup")};
-
-            ALTER TABLE {qualified_table(schema, table_name + "_rebuild")}
-            RENAME TO {quote_identifier(table_name)};
-
-            DROP TABLE {qualified_table(schema, table_name + "_backup")};
-        EXCEPTION
-            WHEN OTHERS THEN
-                DROP TABLE IF EXISTS {qualified_table(schema, table_name + "_rebuild")};
-                IF EXISTS (
-                    SELECT FROM information_schema.tables
-                    WHERE table_schema = {sql_literal(schema)}
-                    AND table_name = {sql_literal(table_name + "_backup")}
-                ) THEN
-                    DROP TABLE IF EXISTS {qualified_table(schema, table_name)};
-                    ALTER TABLE {qualified_table(schema, table_name + "_backup")}
-                    RENAME TO {quote_identifier(table_name)};
-                END IF;
-                RAISE;
-        END $$;
-    '''
+    rebuild_query = build_table_rebuild_sql(schema, table_name)
 
     try:
         if not engine:
@@ -813,7 +939,38 @@ def drop_all_null_table_columns(
     dropped_columns = []
     checked_columns = set()
 
+    # One full scan per column made this O(columns x rows): ~1,600 scans of a wide
+    # table per call, and it runs after most writes. COUNT(col) ignores NULLs, so a
+    # whole batch of columns is answered by a single scan.
+    null_count_cache: Dict[str, Tuple[int, int]] = {}
+    null_count_batch_size = 200
+
+    def _prefetch_null_counts(columns: List[str]) -> None:
+        for start in range(0, len(columns), null_count_batch_size):
+            batch = columns[start:start + null_count_batch_size]
+            select_list = ", ".join(f"COUNT({quote_identifier(c)})" for c in batch)
+            batch_query = (
+                f"SELECT COUNT(*), {select_list} "
+                f"FROM {qualified_table(schema, table_name)};;"
+            )
+            try:
+                result = inject_sql_with_return(batch_query)
+            except Exception as exc:
+                logging.warning(
+                    "Batched null count failed for %s.%s (%s); falling back to per-column checks",
+                    schema, table_name, exc,
+                )
+                continue
+            if not result or not result[0] or len(result[0]) != len(batch) + 1:
+                continue
+            row = result[0]
+            total = int(row[0])
+            for column, non_null in zip(batch, row[1:]):
+                null_count_cache[column] = (total, total - int(non_null))
+
     def _null_counts(column: str) -> Optional[Tuple[int, int]]:
+        if column in null_count_cache:
+            return null_count_cache[column]
         null_count_query = f'''
             SELECT
                 COUNT(*) AS total_count,
@@ -876,6 +1033,8 @@ def drop_all_null_table_columns(
             )
             return
         dropped_columns.append(column)
+
+    _prefetch_null_counts(table_columns)
 
     for column in table_columns:
         if column in checked_columns or column in dropped_columns:
@@ -1316,8 +1475,13 @@ def run_query_and_return_df(query) -> pd.DataFrame:
             logging.warning(f"Query is of type {type(query)}, converting to string")
             query = str(query)
         # Use connect() for read operations
+        started = time.perf_counter()
         with engine.connect() as conn:  # type: ignore[union-attr]
             df = pd.read_sql_query(text(query), conn)
+        profiler.observe(
+            "run_query_and_return_df", "dataframe query", query, time.perf_counter() - started,
+            rows=len(df), explain_runner=_run_explain,
+        )
         return df
     except Exception as ex:
         logging.error(f"Error in run_query_and_return_df: {formatError(ex)}")
@@ -1531,6 +1695,23 @@ def generateAndRunUpdateQuery(table: str, df: pd.DataFrame,disharge:bool=False):
             results = inject_sql_with_return(batch_type_query)
             column_types = {row[0]: row[1] for row in results} if results else {}
             existing_columns = set(column_types.keys())
+
+        # Columns that no longer exist on the target (e.g. dropped as all-null
+        # earlier in the same run) cannot be updated: referencing them fails the
+        # whole statement with UndefinedColumn. Skip them, keeping the key columns.
+        key_columns = {'uid', 'facility', 'unique_key', 'unique_key_dis', 'facility_dis'}
+        missing_columns = [
+            col for col in df.columns
+            if col not in existing_columns and col not in key_columns
+        ]
+        if missing_columns:
+            logging.warning(
+                "Skipping %s column(s) not present in %s during update: %s",
+                len(missing_columns), table, missing_columns[:20],
+            )
+            df = df.drop(columns=missing_columns)
+            if not [c for c in df.columns if c not in key_columns]:
+                return
 
         # Add 'unknown' for columns not found in table
         for col in df.columns:

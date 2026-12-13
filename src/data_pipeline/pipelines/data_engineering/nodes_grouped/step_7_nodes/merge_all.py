@@ -651,7 +651,9 @@ def merge_raw_admissions_and_discharges(clean_derived_data_output):
         # Test if previous node has completed successfully
         if not clean_derived_data_output:
             logging.error("Creating Clean Tables Did Not Complete Well.")
-            return None
+            # Kedro refuses to save None as a node output, which would abort the
+            # remaining nodes; return a failure status instead.
+            return dict(status="Failed", message="Raw Data Merging Skipped: clean data step incomplete")
 
         logging.info("...........Creating Raw Joined Admission Discharges.............")
         country = params['country']
@@ -1023,10 +1025,16 @@ def merge_raw_admissions_and_discharges(clean_derived_data_output):
 
         return dict(status="Success", message="Raw Data Merging Complete")
     except Exception as e:
-        logging.error("!!! An error occurred Cleaning Derived Data: ")
-        cron_log.write(
-            f"StartTime: {cron_time}   Instance: {env}   Status: Failed Stage: Data Cleaning for Research"
-        )
-        cron_log.close()
+        logging.error("!!! An error occurred merging raw admissions and discharges: ")
         logging.error(formatError(e))
-      
+        try:
+            with open(cron_log_file, "a+") as failure_log:
+                failure_log.write(
+                    f"StartTime: {cron_time}   Instance: {env}   Status: Partial Success   "
+                    f"Stage: Merging Raw Admissions and Discharges \n"
+                )
+        except OSError:
+            logging.exception("Could not write merge failure to the cron log")
+        # Returning None would make Kedro raise DataSetError and skip every later
+        # node (e.g. create_preterm_neonatal_dataset); report failure and go on.
+        return dict(status="Failed", message="Raw Data Merging Failed")

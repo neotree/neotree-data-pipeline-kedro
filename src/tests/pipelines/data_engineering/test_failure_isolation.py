@@ -4,6 +4,7 @@ import ast
 import hashlib
 import logging
 import re
+import time
 import unittest
 from datetime import datetime
 from pathlib import Path
@@ -135,7 +136,8 @@ class FailureIsolationTests(unittest.TestCase):
         engine.raw_connection.return_value = connection
         namespace = {
             'engine': engine, 'text': object(), 'logging': logging,
-            '_redact_sql_for_log': str,
+            '_redact_sql_for_log': str, 'time': time, 'profiler': Mock(),
+            '_run_explain': Mock(),
         }
         inject = load_function(ROOT / 'conf/common/sql_functions.py', 'inject_sql', namespace)
         with self.assertRaises(ValueError):
